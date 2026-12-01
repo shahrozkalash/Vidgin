@@ -53,7 +53,12 @@ from vidgen.train_utils import (
     guarded_optimizer_step, load_pooled_ema, make_grad_scaler,
     oom_guidance, resolve_amp_for_device, validate_train_options,
 )
-from vidgen.vae.model import CausalVAE, build_vae, vae_loss
+from vidgen.vae.discriminator import (
+    PatchDiscriminator3d, discriminator_hinge_loss, generator_hinge_loss,
+)
+from vidgen.vae.model import (
+    CausalVAE, build_vae, gradient_difference_loss, vae_loss,
+)
 
 
 class VAETrainer:
@@ -70,9 +75,13 @@ class VAETrainer:
                  grad_accum: int | None = None,
                  amp: str | None = None,
                  ema_decay: float | None = None,
-                 crop: int | None = None,
                  dist_info: DistInfo | None = None,
-                 cfg: VidgenConfig | None = None):
+                 crop: int | None = None,
+                 cfg: VidgenConfig | None = None,
+                 disc_weight: float = 0.0,
+                 edge_weight: float = 0.0,
+                 l1_weight: float = 0.0,
+                 disc_lr: float | None = None):
         # Distributed (torchrun) is opt-in: with no torchrun environment
         # this is the single-process info and every path below is exactly
         # the original single-GPU one.
@@ -126,6 +135,29 @@ class VAETrainer:
             # Only when enabled: a default run's train_config stays
             # exactly the historical one.
             self.train_config["ema_decay"] = float(ema_decay)
+        # Optional sharpness training (opt-in, all defaults OFF so the
+        # historical run is unchanged): pure L1 + gradient/edge terms,
+        # and a PatchGAN adversarial term from our own random-init
+        # discriminator (vidgen/vae/discriminator.py). No pretrained
+        # perceptual network is used anywhere — that is the protocol.
+        self.disc_weight = float(disc_weight)
+        self.edge_weight = float(edge_weight)
+        self.l1_weight = float(l1_weight)
+        if self.disc_weight or self.edge_weight or self.l1_weight:
+            self.train_config["disc_weight"] = self.disc_weight
+            self.train_config["edge_weight"] = self.edge_weight
+            self.train_config["l1_weight"] = self.l1_weight
+        self.disc = None
+        self.disc_opt = None
+        self._disc_pair = None
+        if self.disc_weight > 0:
+            self.disc = PatchDiscriminator3d().to(self.device)
+            self.disc_opt = torch.optim.AdamW(
+                self.disc.parameters(),
+                lr=float(disc_lr) if disc_lr is not None else lr,
+                betas=(0.5, 0.9))
+            self.train_config["disc_lr"] = float(
+                disc_lr) if disc_lr is not None else float(lr)
         # Random spatial crop for real-clip training (FolderClipDataset):
         # train on crop x crop windows of the stored frames when the
         # full frame does not fit in memory. Only when set: a default
@@ -148,10 +180,14 @@ class VAETrainer:
         if data_dir:
             manifest_name = (f"manifest_{data_split}.jsonl" if data_split
                              else "manifest.jsonl")
+            # crop/seed are passed only when cropping: the dataset's
+            # crop support landed with the --crop feature, and a plain
+            # run must keep working with a dataset built without it.
+            _ds_kw = {"crop": crop, "seed": seed} if crop is not None else {}
             self.dataset = FolderClipDataset(
                 data_dir, height=self.cfg.height, width=self.cfg.width,
                 frames=self.cfg.frames, shard=data_shard,
-                manifest_name=manifest_name, crop=crop, seed=seed)
+                manifest_name=manifest_name, **_ds_kw)
             num_items = len(self.dataset)
         else:
             self.dataset = MovingMNISTDataset(
@@ -197,6 +233,7 @@ class VAETrainer:
         self.opt.zero_grad()
         total_loss = 0.0
         last_recon = last_kl = 0.0
+        last_adv = last_edge = last_l1 = 0.0
         last_batch = 0
         for _micro in range(self.grad_accum):
             batch_idx = self._next_batch_idx()
@@ -206,7 +243,21 @@ class VAETrainer:
                 recon, mu, logvar, kl = self.vae(clips)
                 loss, recon_loss, kl_term = vae_loss(
                     recon, clips, kl, self.kl_weight,
-                    getattr(self, "recon_weight", 1.0))
+                    getattr(self, "recon_weight", 1.0),
+                    l1_weight=getattr(self, "l1_weight", 0.0),
+                    edge_weight=getattr(self, "edge_weight", 0.0))
+                if getattr(self, "disc", None) is not None:
+                    adv = generator_hinge_loss(self.disc(recon))
+                    loss = loss + self.disc_weight * adv
+                    last_adv = float(adv.detach())
+                    # Kept (detached) for the critic's own step below.
+                    self._disc_pair = (clips.detach(), recon.detach())
+                if getattr(self, "edge_weight", 0.0):
+                    last_edge = float(
+                        gradient_difference_loss(recon, clips).detach())
+                if getattr(self, "l1_weight", 0.0):
+                    last_l1 = float(torch.nn.functional.l1_loss(
+                        recon, clips).detach())
             scaled = loss / self.grad_accum
             if self.scaler is not None:
                 self.scaler.scale(scaled).backward()
@@ -226,6 +277,21 @@ class VAETrainer:
             self.sched.step()
         if self.ema is not None and outcome == "stepped":
             self.ema.update({"vae": unwrap_model(self.vae)})
+        # Critic's own step: one hinge update on the last micro-batch's
+        # (real, detached recon) pair, only when the VAE actually
+        # stepped. Its grads from the generator pass are cleared first.
+        last_disc = None
+        if getattr(self, "disc", None) is not None and outcome == "stepped" \
+                and self._disc_pair is not None:
+            real, fake = self._disc_pair
+            self.disc_opt.zero_grad()
+            with amp_context(self.device, self.amp):
+                d_loss = discriminator_hinge_loss(
+                    self.disc(real), self.disc(fake))
+            d_loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.disc.parameters(), 1.0)
+            self.disc_opt.step()
+            last_disc = float(d_loss.detach())
         secs = time.perf_counter() - t0
         samples = last_batch * self.world_size * self.grad_accum
         rec = {"step": self.step, "loss": total_loss / self.grad_accum,
@@ -233,6 +299,14 @@ class VAETrainer:
                "lr": self.opt.param_groups[0]["lr"], "grad_norm": float(grad_norm),
                "secs": round(secs, 3),
                "clips_per_sec": round(samples / max(secs, 1e-9), 2)}
+        if getattr(self, "disc", None) is not None:
+            rec["adv"] = last_adv
+            if last_disc is not None:
+                rec["disc"] = last_disc
+        if getattr(self, "edge_weight", 0.0):
+            rec["edge"] = last_edge
+        if getattr(self, "l1_weight", 0.0):
+            rec["l1"] = last_l1
         if outcome != "stepped":
             rec[outcome] = True
         if str(self.device).startswith("cuda") and torch.cuda.is_available():
@@ -262,6 +336,11 @@ class VAETrainer:
             payload["scaler"] = self.scaler.state_dict()
         if self.ema is not None:
             payload["ema"] = self.ema.state_dict()
+        if getattr(self, "disc", None) is not None:
+            # Training-only critic: rides along separately; consumers
+            # that load payload["vae"] never see it.
+            payload["disc"] = self.disc.state_dict()
+            payload["disc_opt"] = self.disc_opt.state_dict()
         return payload
 
     def load_state_dict(self, payload: dict) -> None:
@@ -290,6 +369,18 @@ class VAETrainer:
         elif self.ema is not None:
             # EMA newly enabled on resume: average from the resumed weights.
             self.ema.reset({"vae": unwrap_model(self.vae)})
+        if "disc" in payload:
+            if getattr(self, "disc", None) is None:
+                raise ValueError(
+                    "checkpoint carries PatchGAN discriminator state but "
+                    "this trainer was built without --disc-weight; resume "
+                    "via VAETrainer.resume so the adversarial setup is "
+                    "restored from train_config")
+            self.disc.load_state_dict(payload["disc"])
+            if "disc_opt" in payload:
+                self.disc_opt.load_state_dict(payload["disc_opt"])
+        # A discriminator newly enabled on resume simply starts fresh:
+        # the critic has no history worth preserving before it exists.
         # Sampler reconciliation: the checkpoint's sampler describes the
         # dataset IT was saved on; this trainer's fresh sampler carries
         # the CURRENT dataset size and batch size. Capture them before
@@ -365,6 +456,9 @@ class VAETrainer:
         for key in ("warmup_steps", "lr_schedule", "total_steps",
                     "grad_accum", "amp", "ema_decay", "crop"):
             if kwargs.get(key) is None and key in stored_tc:
+                kwargs[key] = stored_tc[key]
+        for key in ("disc_weight", "edge_weight", "l1_weight", "disc_lr"):
+            if not kwargs.get(key) and key in stored_tc:
                 kwargs[key] = stored_tc[key]
         tr = cls(preset=payload["preset"], **kwargs)
         tr.load_state_dict(payload)
@@ -450,6 +544,18 @@ def main() -> None:
                          "training, sampling and evaluation then use it "
                          "automatically. Default: off. On --resume the "
                          "stored value wins.")
+    ap.add_argument("--disc-weight", type=float, default=0.0,
+                    help="PatchGAN adversarial weight (our own random-init "
+                         "3D discriminator, hinge loss). Default 0 = off, "
+                         "the historical loss. Try 0.1 for a sharpness leg.")
+    ap.add_argument("--edge-weight", type=float, default=0.0,
+                    help="pure gradient/edge matching weight (no pretrained "
+                         "network). Default 0 = off.")
+    ap.add_argument("--l1-weight", type=float, default=0.0,
+                    help="L1 reconstruction weight alongside MSE. "
+                         "Default 0 = off.")
+    ap.add_argument("--disc-lr", type=float, default=None,
+                    help="discriminator learning rate (default: --lr)")
     ap.add_argument("--crop", type=int, default=None, metavar="N",
                     help="train on random NxN spatial crops of the "
                          "stored frames (real-clip --data-dir only): the "
@@ -483,6 +589,8 @@ def main() -> None:
     if args.require_real and not args.data_dir:
         ap.error("--require-real needs --data-dir: refusing to fall back "
                  "to synthetic Moving MNIST for a real training run")
+    if args.disc_weight < 0 or args.edge_weight < 0 or args.l1_weight < 0:
+        ap.error("--disc-weight/--edge-weight/--l1-weight must be >= 0")
     if args.data_split and not args.data_dir:
         ap.error("--data-split needs --data-dir (splits live in the "
                  "real-clip dataset directory)")
@@ -508,7 +616,9 @@ def main() -> None:
                 warmup_steps=args.warmup_steps,
                 lr_schedule=args.lr_schedule,
                 grad_accum=args.grad_accum, amp=args.amp,
-                ema_decay=args.ema_decay, crop=args.crop,
+                ema_decay=args.ema_decay,
+                disc_weight=args.disc_weight, edge_weight=args.edge_weight,
+                l1_weight=args.l1_weight, disc_lr=args.disc_lr, crop=args.crop,
                 dist_info=dist_info)
             if main_rank:
                 print(f"resumed from {args.resume} at step {tr.step}")
@@ -525,7 +635,9 @@ def main() -> None:
                             lr_schedule=args.lr_schedule,
                             total_steps=args.steps,
                             grad_accum=args.grad_accum, amp=args.amp,
-                            ema_decay=args.ema_decay, crop=args.crop,
+                            ema_decay=args.ema_decay,
+                            disc_weight=args.disc_weight, edge_weight=args.edge_weight,
+                            l1_weight=args.l1_weight, disc_lr=args.disc_lr, crop=args.crop,
                             dist_info=dist_info)
             if args.init_weights:
                 tr.load_vae_weights(args.init_weights,

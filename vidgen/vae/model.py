@@ -206,13 +206,47 @@ def build_vae(cfg=None, payload: dict | None = None) -> "CausalVAE":
     return CausalVAE()
 
 
-def vae_loss(recon, x, kl, kl_weight: float = 1e-4, recon_weight: float = 1.0):
+def gradient_difference_loss(recon, x):
+    """L1 between spatial/temporal gradients of recon and target.
+
+    Pure, own-code sharpness term (no pretrained network): MSE alone
+    rewards a blurry average, because a soft edge is wrong everywhere
+    by a little; matching the *differences* between neighbouring
+    pixels/frames punishes exactly that softness — an edge that is
+    present in the target must be present, at the same place and
+    strength, in the reconstruction. Zero when recon == x.
+    """
+    total = recon.new_zeros(())
+    terms = 0
+    for dim in (2, 3, 4):  # T, H, W
+        if recon.shape[dim] > 1:
+            total = total + F.l1_loss(
+                recon.diff(dim=dim), x.diff(dim=dim))
+            terms += 1
+    return total / max(terms, 1)
+
+
+def vae_loss(recon, x, kl, kl_weight: float = 1e-4, recon_weight: float = 1.0,
+             l1_weight: float = 0.0, edge_weight: float = 0.0):
     """Total VAE loss: recon_weight * MSE + kl_weight * KL.
 
     ``recon_weight`` defaults to 1.0 (the historical loss); it exists so
     an experiment can rebalance reconstruction against KL pressure
     without editing code. Returns (total, recon, kl) with recon/kl the
     UNWEIGHTED terms, so logged numbers stay comparable across weights.
+
+    Optional pure sharpness terms (both default 0.0 = historical loss,
+    byte-identical totals): ``l1_weight`` adds an L1 reconstruction
+    term (less prone than MSE to averaging two plausible pixel values
+    into a blur), and ``edge_weight`` adds
+    :func:`gradient_difference_loss`. Neither uses any pretrained
+    model — perceptual losses powered by someone else's trained
+    network are deliberately NOT used here.
     """
     recon_loss = F.mse_loss(recon, x)
-    return recon_weight * recon_loss + kl_weight * kl, recon_loss, kl
+    total = recon_weight * recon_loss + kl_weight * kl
+    if l1_weight:
+        total = total + l1_weight * F.l1_loss(recon, x)
+    if edge_weight:
+        total = total + edge_weight * gradient_difference_loss(recon, x)
+    return total, recon_loss, kl
