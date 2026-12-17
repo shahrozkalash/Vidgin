@@ -195,8 +195,8 @@ def test_grow_small_to_vae130_param_count_and_silence():
                        src["encoder.mu.weight"])
     assert grown["encoder.mu.weight"][:, 256:].abs().sum() == 0
     cfg = get_preset("small-vae130")
-    assert (cfg.vae_latent_ch, cfg.vae_base_ch) == (32, 192)
-    assert cfg.latent_channels == 32  # DiT geometry unchanged
+    assert (cfg.vae_latent_ch, cfg.vae_base_ch) == (64, 192)
+    assert cfg.latent_channels == 64  # donor truth: R10 grown VAE
 
 
 # --------------------------------- (c) real checkpoint + clip smoke
