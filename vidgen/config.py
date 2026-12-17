@@ -179,10 +179,14 @@ def _small_vae130() -> VidgenConfig:
     # = 131,133,059 params; mu weight (64,768) proves it). No growth
     # step: train donor directly via train_vae --init-weights.
     # NOTE latent_channels=64: DiT must consume 64ch latents.
+    # Geometry = R11 stored clips (65 frames, 1280x720 portrait);
+    # training reads random 320x320 crops (--crop 320), exactly as
+    # R11 did. Do NOT shrink to 33x256: FolderClipDataset asserts the
+    # stored shape equals cfg (frames,height,width).
     return VidgenConfig(
-        name="small-vae130", height=256, width=256, frames=33,
+        name="small-vae130", height=1280, width=720, frames=65,
         latent_channels=64, vae_latent_ch=64, vae_base_ch=192,
-        latent_t=9, latent_h=32, latent_w=32,
+        latent_t=17, latent_h=160, latent_w=90,
         dit=DiTConfig(layers=16, dim=1024, heads=16, ffn=4096, rope_split=(22, 22, 20)),
         target_params_m=390.0,
     )

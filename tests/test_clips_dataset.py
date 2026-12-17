@@ -233,3 +233,25 @@ def test_build_clip_filters():
     assert build_clip(short, 17, 64) == (None, "too_short")
     static = np.stack([_moving_gradient()[0]] * 60)
     assert build_clip(static, 17, 64)[1] == "quality_fail(motion)"
+
+
+def test_vae130_preset_accepts_r11_raw_clips_with_crop320(tmp_path):
+    """Regression (Kaggle 2026-12-17): R11 stored clips are raw
+    (65,1280,720,3); small-vae130 preset must describe that geometry so
+    FolderClipDataset accepts them and --crop 320 yields the R11
+    training window [3,65,320,320]."""
+    from vidgen.config import get_preset
+
+    cfg = get_preset("small-vae130")
+    assert (cfg.frames, cfg.height, cfg.width) == (65, 1280, 720)
+    rng = np.random.default_rng(0)
+    clip = rng.integers(0, 256, size=(65, 1280, 720, 3), dtype=np.uint8)
+    np.save(tmp_path / "clip_000001.npy", clip)
+    (tmp_path / "manifest.jsonl").write_text(
+        json.dumps({"file": "clip_000001.npy", "caption": "x"}) + "\n")
+    ds = FolderClipDataset(str(tmp_path), frames=cfg.frames,
+                           height=cfg.height, width=cfg.width,
+                           crop=320, seed=0)
+    t, caption = ds[0]
+    assert t.shape == (3, 65, 320, 320), t.shape
+    assert t.dtype == torch.float32 and caption == "x"
