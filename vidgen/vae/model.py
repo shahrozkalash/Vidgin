@@ -74,6 +74,17 @@ class ResBlock3d(nn.Module):
         return x + self.c2(h)
 
 
+def _maybe_checkpoint(module, fn, x):
+    """Run fn(x), recomputing activations in backward when the owning
+    module has gradient checkpointing on (training + grad enabled only;
+    eval/no-grad paths are byte-identical to the plain call)."""
+    if getattr(module, "grad_checkpoint", False) and module.training \
+            and torch.is_grad_enabled():
+        return torch.utils.checkpoint.checkpoint(
+            fn, x, use_reentrant=False)
+    return fn(x)
+
+
 class Encoder3d(nn.Module):
     """[B,3,T,H,W] -> mu, logvar [B,16,t,h,w] with 4x temporal / 8x spatial."""
 
@@ -84,15 +95,21 @@ class Encoder3d(nn.Module):
         self.down2 = CausalConv3d(base_ch * 2, base_ch * 4, kernel=(3, 4, 4), stride=(2, 2, 2))
         self.down3 = CausalConv3d(base_ch * 4, base_ch * 4, kernel=(3, 3, 3), stride=(1, 2, 2))
         self.mid = ResBlock3d(base_ch * 4)
+        self.grad_checkpoint = False
         self.mu = nn.Conv3d(base_ch * 4, latent_ch, 1)
         self.logvar = nn.Conv3d(base_ch * 4, latent_ch, 1)
 
     def forward(self, x):
-        h = self.in_conv(x)
-        h = F.silu(self.down1(h))
-        h = F.silu(self.down2(h))
-        h = F.silu(self.down3(h))
-        h = self.mid(h)
+        # Segment checkpointing: only segment-boundary tensors are kept
+        # for backward; pad/silu/conv intermediates inside a segment are
+        # recomputed. The big boundaries (192ch full-res etc.) remain,
+        # but the duplicated intermediates that OOM a 16 GB T4 at
+        # 65 frames x crop 320 do not.
+        h = _maybe_checkpoint(self, self.in_conv, x)
+        h = _maybe_checkpoint(self, lambda t: F.silu(self.down1(t)), h)
+        h = _maybe_checkpoint(self, lambda t: F.silu(self.down2(t)), h)
+        h = _maybe_checkpoint(self, lambda t: F.silu(self.down3(t)), h)
+        h = _maybe_checkpoint(self, self.mid, h)
         return self.mu(h), self.logvar(h)
 
 
@@ -113,15 +130,17 @@ class Decoder3d(nn.Module):
         # mirror of down1 (3,4,4) s=(2,2,2): t -> 2t-1, h -> 2h
         self.up1 = nn.ConvTranspose3d(base_ch * 2, base_ch, (3, 4, 4),
                                       stride=(2, 2, 2), padding=(1, 1, 1))
+        self.grad_checkpoint = False
         self.out_conv = CausalConv3d(base_ch, 3)
 
     def forward(self, z):
-        h = self.in_conv(z)
-        h = self.mid(h)
-        h = F.silu(self.up3(h))   # (t, 2h, 2w)
-        h = F.silu(self.up2(h))   # (2t-1, 4h, 4w)
-        h = F.silu(self.up1(h))   # (4t-3, 8h, 8w)
-        return torch.tanh(self.out_conv(h))
+        h = _maybe_checkpoint(
+            self, lambda t: self.mid(self.in_conv(t)), z)
+        h = _maybe_checkpoint(self, lambda t: F.silu(self.up3(t)), h)
+        h = _maybe_checkpoint(self, lambda t: F.silu(self.up2(t)), h)
+        h = _maybe_checkpoint(self, lambda t: F.silu(self.up1(t)), h)
+        return _maybe_checkpoint(
+            self, lambda t: torch.tanh(self.out_conv(t)), h)
 
 
 class CausalVAE(nn.Module):
@@ -133,6 +152,16 @@ class CausalVAE(nn.Module):
         self.encoder = Encoder3d(latent_ch, base_ch)
         self.decoder = Decoder3d(latent_ch, base_ch)
         self.latent_ch = latent_ch
+        self.grad_checkpoint = False
+
+    def set_grad_checkpoint(self, enabled: bool = True) -> None:
+        """Toggle segment gradient checkpointing (encoder + decoder).
+        Recomputes segment intermediates in backward: several GB less
+        activation memory at 65f/crop320, ~one extra forward of cost.
+        Outputs/gradients are unchanged (exact recompute)."""
+        self.grad_checkpoint = bool(enabled)
+        self.encoder.grad_checkpoint = bool(enabled)
+        self.decoder.grad_checkpoint = bool(enabled)
 
     def encode(self, x):
         return self.encoder(x)

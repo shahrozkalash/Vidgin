@@ -40,3 +40,30 @@ def test_vae_causal_receptive_field():
     assert early < 1e-5, f"future frame leaked into past latents: {early}"
     late = (mu1[:, :, 4:] - mu2[:, :, 4:]).abs().max()
     assert late > 1e-3, "last frame should affect the last latent"
+
+
+def test_vae_grad_checkpoint_equivalence():
+    """Segment checkpointing must be exact: same outputs and grads."""
+    torch.manual_seed(0)
+    vae = CausalVAE(latent_ch=16, base_ch=32).train()
+    x = torch.rand(1, 3, 17, 64, 64) * 2 - 1
+    def run():
+        mu, logvar = vae.encode(x)
+        recon = vae.decode(mu)
+        loss = recon.pow(2).mean() + 1e-4 * (
+            -0.5 * (1 + logvar - mu.pow(2) - logvar.exp()).mean())
+        loss.backward()
+        grads = {n: p.grad.clone() for n, p in vae.named_parameters()}
+        return recon.detach(), mu.detach(), loss.detach(), grads
+    recon0, mu0, loss0, grads0 = run()
+    vae.zero_grad(set_to_none=True)
+    vae.set_grad_checkpoint(True)
+    recon1, mu1, loss1, grads1 = run()
+    assert torch.equal(recon0, recon1)
+    assert torch.equal(mu0, mu1)
+    assert torch.equal(loss0, loss1)
+    for n in grads0:
+        assert torch.allclose(grads0[n], grads1[n], atol=1e-6), n
+    vae.set_grad_checkpoint(False)
+    assert not vae.encoder.grad_checkpoint
+    assert not vae.decoder.grad_checkpoint

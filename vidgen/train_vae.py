@@ -85,7 +85,8 @@ class VAETrainer:
                  disc_weight: float = 0.0,
                  edge_weight: float = 0.0,
                  l1_weight: float = 0.0,
-                 disc_lr: float | None = None):
+                 disc_lr: float | None = None,
+                 grad_checkpoint: bool = False):
         # Distributed (torchrun) is opt-in: with no torchrun environment
         # this is the single-process info and every path below is exactly
         # the original single-GPU one.
@@ -111,6 +112,13 @@ class VAETrainer:
             os.makedirs(ckpt_dir, exist_ok=True)
 
         self.vae = build_vae(self.cfg).to(self.device)
+        # Segment gradient checkpointing (opt-in): recompute VAE segment
+        # intermediates in backward. Needed at 65f/crop320 on 16 GB
+        # cards under DDP (Kaggle T4 x2 smoke OOM 2026-12-17; the same
+        # shape fit single-GPU Colab T4 at 10.7 GB in R10/R11).
+        self.grad_checkpoint = bool(grad_checkpoint)
+        if self.grad_checkpoint:
+            self.vae.set_grad_checkpoint(True)
         self.opt = torch.optim.AdamW(self.vae.parameters(), lr=lr)
         # Phase 4/5 (shared with the DiT trainer via vidgen.train_utils):
         # LR schedule, AMP, gradient accumulation — defaults reproduce
@@ -169,6 +177,8 @@ class VAETrainer:
         self.crop = crop
         if crop is not None:
             self.train_config["crop"] = int(crop)
+        if self.grad_checkpoint:
+            self.train_config["grad_checkpoint"] = True
         # EMA of the VAE weights (as in the DiT trainer). Everything that
         # USES a trained VAE — DiT training, sampling, evaluation,
         # measure_latents — prefers these weights when present
@@ -485,7 +495,8 @@ class VAETrainer:
             kwargs["cfg"] = VidgenConfig.from_dict(payload["config"])
         stored_tc = payload.get("train_config") or {}
         for key in ("warmup_steps", "lr_schedule", "total_steps",
-                    "grad_accum", "amp", "ema_decay", "crop"):
+                    "grad_accum", "amp", "ema_decay", "crop",
+                    "grad_checkpoint"):
             if kwargs.get(key) is None and key in stored_tc:
                 kwargs[key] = stored_tc[key]
         for key in ("disc_weight", "edge_weight", "l1_weight", "disc_lr"):
@@ -598,6 +609,12 @@ def main() -> None:
                          "full frame does not fit in GPU memory. Default: "
                          "off (full frames). On --resume the stored "
                          "value wins.")
+    ap.add_argument("--grad-checkpoint", action="store_true",
+                    help="recompute VAE segment activations in backward "
+                         "(~one extra forward, several GB less memory; "
+                         "needed at 65f/crop320 on 16 GB GPUs under DDP). "
+                         "Default off; on --resume the stored value wins "
+                         "unless this flag is passed.")
     ap.add_argument("--probe-every", type=int, default=0, metavar="N",
                     help="every N steps, measure the model on a FIXED probe "
                          "set (vidgen/probe.py) so you can see whether "
@@ -653,6 +670,7 @@ def main() -> None:
                 ema_decay=args.ema_decay,
                 disc_weight=args.disc_weight, edge_weight=args.edge_weight,
                 l1_weight=args.l1_weight, disc_lr=args.disc_lr, crop=args.crop,
+                grad_checkpoint=args.grad_checkpoint or None,
                 dist_info=dist_info)
             if main_rank:
                 print(f"resumed from {args.resume} at step {tr.step}")
@@ -672,6 +690,7 @@ def main() -> None:
                             ema_decay=args.ema_decay,
                             disc_weight=args.disc_weight, edge_weight=args.edge_weight,
                             l1_weight=args.l1_weight, disc_lr=args.disc_lr, crop=args.crop,
+                            grad_checkpoint=args.grad_checkpoint,
                             dist_info=dist_info)
             if args.init_weights:
                 tr.load_vae_weights(args.init_weights,
