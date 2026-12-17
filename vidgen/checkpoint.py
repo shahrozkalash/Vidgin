@@ -61,6 +61,17 @@ def _numpy_safe_globals() -> list:
         np.ndarray, np.dtype, type(np.dtype(np.uint32)),
         (_reconstruct, "numpy._core.multiarray._reconstruct"),
         (_reconstruct, "numpy.core.multiarray._reconstruct"),
+        # numpy scalar globals: legacy payloads (optimizer/sampler
+        # state saved by older trainers) pickle np.float64/np.int64
+        # values as numpy.core.multiarray.scalar — its absence broke
+        # a resume on 2026-12-11 (Scene Mask weights-only fallback).
+        (np.core.multiarray.scalar, "numpy.core.multiarray.scalar"),
+        (np.core.multiarray.scalar, "numpy._core.multiarray.scalar"),
+        np.float64, np.float32, np.int64, np.int32,
+        # numpy 2 per-dtype classes (numpy.dtypes.Float64DType, ...)
+        *[type(np.dtype(t)) for t in
+          (np.float64, np.float32, np.int64, np.int32, np.uint32,
+           np.bool_)],
     ]
 
 

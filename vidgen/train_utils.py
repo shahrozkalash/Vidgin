@@ -99,14 +99,24 @@ def resolve_amp_for_device(device, amp: str | None) -> tuple:
       no GradScaler and fp16 autocast there is the flaky path — fp32
       always works, and a cheap machine that trains slowly beats one
       that trains wrong. bf16 on MPS is honoured (PyTorch supports it).
-    * Everything else — CUDA fp16/bf16, CPU bf16, XPU, XLA — passes
-      through unchanged, so existing CUDA runs are bit-identical.
+    * fp16 on XLA (TPU) becomes bf16: TPU has no fp16 tensor cores
+      worth the name and no GradScaler path; bf16 is its native
+      mixed precision. This matters on RESUME — a Colab fp16 run's
+      stored train_config would otherwise drag fp16 onto the TPU.
+    * Everything else — CUDA fp16/bf16, CPU bf16, XPU, XLA bf16 —
+      passes through unchanged, so existing CUDA runs are
+      bit-identical.
     """
     if amp is None:
         return "none", None
     if amp not in AMP_MODES:
         raise ValueError(f"unknown amp mode {amp!r}; choose {AMP_MODES}")
     dev_type = torch.device(str(device)).type
+    if dev_type == "xla" and amp == "fp16":
+        return "bf16", (
+            "amp=fp16 is not a TPU mode (no GradScaler, fp16 units "
+            "are vestigial); using amp=bf16, the TPU's native mixed "
+            "precision, for this run")
     if dev_type == "mps" and amp == "fp16":
         return "none", (
             "amp=fp16 is not safe on MPS (no GradScaler, flaky autocast); "

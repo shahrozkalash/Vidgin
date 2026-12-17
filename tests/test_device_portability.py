@@ -60,8 +60,32 @@ def test_auto_picks_xpu_on_intel(monkeypatch):
 
 def test_explicit_devices_pass_through(monkeypatch):
     _fake_backends(monkeypatch, set())
-    for name in ("cpu", "cuda", "cuda:1", "mps", "xpu", "xla"):
+    for name in ("cpu", "cuda", "cuda:1", "mps", "xpu"):
         assert resolve_device(name) == name
+
+
+def test_explicit_xla_needs_torch_xla(monkeypatch):
+    # Naming XLA imports torch_xla to register the backend; without
+    # the package it fails loudly with instructions, not cryptically.
+    import vidgen.xla_support as xla_mod
+
+    def no_xla():
+        raise RuntimeError("device 'xla' requested but torch_xla "
+                           "is not installed")
+
+    monkeypatch.setattr(xla_mod, "ensure_xla_imported", no_xla)
+    with pytest.raises(RuntimeError, match="torch_xla"):
+        resolve_device("xla")
+    monkeypatch.setattr(xla_mod, "ensure_xla_imported", lambda: None)
+    assert resolve_device("xla") == "xla"
+    assert resolve_device("tpu") == "xla"  # alias
+
+
+def test_xla_fp16_maps_to_bf16():
+    amp, warn = resolve_amp_for_device("xla", "fp16")
+    assert amp == "bf16" and warn
+    assert resolve_amp_for_device("xla", "bf16") == ("bf16", None)
+    assert make_grad_scaler("xla", "bf16") is None
 
 
 def test_backend_probe_never_raises(monkeypatch):

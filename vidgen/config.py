@@ -187,22 +187,6 @@ def _small360p() -> VidgenConfig:
     )
 
 
-def _portrait720p() -> VidgenConfig:
-    return VidgenConfig(
-        name="portrait720p", height=1280, width=720, frames=33,
-        # R10 round (decided 2026-11-18): the VAE grown to 131M params
-        # (base 192 / latent 64) after R9's clarity verdict ("better but
-        # still blurry"), trained at 720x1280 portrait — Sheroz's robot/
-        # armor pool is portrait. Latent grid 9 x 160 x 90. Init weights:
-        # grown130m transplant from R9 step 40,000 (Drive
-        # vidgin-checkpoints/grown130m_r9_step_040000.pt).
-        latent_channels=64, vae_latent_ch=64, vae_base_ch=192,
-        latent_t=9, latent_h=160, latent_w=90,
-        dit=DiTConfig(layers=16, dim=1024, heads=16, ffn=4096, rope_split=(22, 22, 20)),
-        target_params_m=270.0,
-    )
-
-
 def _vidgen480p() -> VidgenConfig:
     return VidgenConfig(
         name="vidgen480p", height=480, width=832, frames=81,
@@ -238,7 +222,6 @@ PRESETS = {
     "tiny": _tiny,
     "small": _small,
     "small360p": _small360p,
-    "portrait720p": _portrait720p,
     "vidgen480p": _vidgen480p,
     "vidgen9b": _vidgen9b,
     "vidgen14b": _vidgen14b,
@@ -255,7 +238,7 @@ def get_preset(name: str) -> VidgenConfig:
     return cfg.validate()
 
 
-AUTO_DEVICE_ORDER = ("cuda", "mps", "xpu")
+AUTO_DEVICE_ORDER = ("cuda", "xla", "mps", "xpu")
 
 
 def _backend_available(name: str) -> bool:
@@ -271,6 +254,12 @@ def _backend_available(name: str) -> bool:
 
         if name == "cuda":
             return bool(torch.cuda.is_available())
+        if name == "xla":
+            # Real TPU only (env-announced + probe); torch_xla alone
+            # also exists in GPU images with no TPU behind it.
+            from vidgen.xla_support import xla_available
+
+            return xla_available()
         if name == "mps":
             return bool(torch.backends.mps.is_available())
         if name == "xpu":
@@ -290,15 +279,26 @@ def resolve_device(prefer: str = "auto") -> str:
     """Device-agnostic resolution; vidgen never hardcodes a CUDA device call.
 
     ``"auto"`` picks the best accelerator this machine actually has —
-    CUDA first, then Apple MPS, then Intel XPU — and falls back to CPU,
-    so the same command trains on a Colab GPU, a Mac mini, a cheap Intel
-    box or a plain CPU machine. Any explicit device string (``"cuda"``,
-    ``"mps"``, ``"xpu"``, ``"xla"``, ``"cpu"``, ...) passes through
-    unchanged; the caller asked for it by name.
+    CUDA first, then a real TPU (XLA), Apple MPS, Intel XPU — and
+    falls back to CPU, so the same command trains on a Colab GPU, a
+    Kaggle TPU, a Mac mini, a cheap Intel box or a plain CPU machine.
+    Any explicit device string (``"cuda"``, ``"mps"``, ``"xpu"``,
+    ``"xla"``, ``"cpu"``, ...) passes through unchanged; the caller
+    asked for it by name. ``"tpu"`` is accepted as an alias for
+    ``"xla"``. Naming XLA imports torch_xla so the backend registers.
     """
     if prefer == "auto":
         for name in AUTO_DEVICE_ORDER:
             if _backend_available(name):
+                if name == "xla":
+                    from vidgen.xla_support import ensure_xla_imported
+
+                    ensure_xla_imported()
                 return name
         return "cpu"
+    if prefer in ("xla", "tpu"):
+        from vidgen.xla_support import ensure_xla_imported
+
+        ensure_xla_imported()
+        return "xla"
     return prefer

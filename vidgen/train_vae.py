@@ -59,6 +59,9 @@ from vidgen.vae.discriminator import (
 from vidgen.vae.model import (
     CausalVAE, build_vae, gradient_difference_loss, vae_loss,
 )
+from vidgen.xla_support import (
+    cpu_copy, is_xla_device, mark_step, move_optimizer_state,
+)
 
 
 class VAETrainer:
@@ -312,6 +315,11 @@ class VAETrainer:
         if str(self.device).startswith("cuda") and torch.cuda.is_available():
             rec["gpu_mem_mb"] = round(
                 torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+        if is_xla_device(self.device):
+            # Flush the lazy XLA graph once per optimizer step;
+            # without mark_step the TPU queue grows unboundedly and
+            # a later sync (checkpoint save) stalls or OOMs.
+            mark_step()
         self.loss_history.append(rec["loss"])
         if self.logger:
             self.logger.log(rec)
@@ -341,6 +349,11 @@ class VAETrainer:
             # that load payload["vae"] never see it.
             payload["disc"] = self.disc.state_dict()
             payload["disc_opt"] = self.disc_opt.state_dict()
+        if is_xla_device(self.device):
+            # XLA tensors are lazy graph handles; torch.save needs
+            # real CPU storage. CUDA/CPU payloads are untouched.
+            mark_step()
+            payload = cpu_copy(payload)
         return payload
 
     def load_state_dict(self, payload: dict) -> None:
@@ -348,6 +361,10 @@ class VAETrainer:
         # Loads go into the UNWRAPPED module: keys are plain either way.
         unwrap_model(self.vae).load_state_dict(payload["vae"])
         self.opt.load_state_dict(payload["opt"])
+        # Checkpoint tensors arrive on CPU (map_location); optimizer
+        # moments must live with the parameters or the first step
+        # fails on XLA/CUDA.
+        move_optimizer_state(self.opt, self.device)
         if "sched" in payload:
             if self.sched is None:
                 raise ValueError(
@@ -379,6 +396,7 @@ class VAETrainer:
             self.disc.load_state_dict(payload["disc"])
             if "disc_opt" in payload:
                 self.disc_opt.load_state_dict(payload["disc_opt"])
+                move_optimizer_state(self.disc_opt, self.device)
         # A discriminator newly enabled on resume simply starts fresh:
         # the critic has no history worth preserving before it exists.
         # Sampler reconciliation: the checkpoint's sampler describes the
@@ -490,7 +508,10 @@ def main() -> None:
                     help="weight of the reconstruction term in the VAE "
                          "loss (default 1.0 = historical loss)")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--device", default="cpu",
+                    help="cpu | cuda | xla (TPU, alias tpu) | auto. "
+                         "XLA runs single-core with bf16 (fp16 is "
+                         "mapped to bf16) and mark_step per step.")
     ap.add_argument("--ckpt-dir", default="checkpoints/tiny-vae")
     ap.add_argument("--ckpt-every", type=int, default=6)
     ap.add_argument("--log", default=None)
