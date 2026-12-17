@@ -711,7 +711,22 @@ def main() -> None:
         for _ in range(args.steps):
             try:
                 tr.train_step()
-            except torch.cuda.OutOfMemoryError:
+            except torch.cuda.OutOfMemoryError as e:
+                # Print the original allocation failure verbatim first:
+                # the generic guidance alone hides how much was asked
+                # for vs how much the process already held, which is
+                # what sizes the fix.
+                print(f"CUDA OOM (rank {dist_info.rank}): {e}",
+                      file=sys.stderr)
+                if torch.cuda.is_available():
+                    dev = torch.cuda.current_device()
+                    print(
+                        f"rank {dist_info.rank} device {dev} "
+                        f"max_allocated_gb="
+                        f"{torch.cuda.max_memory_allocated(dev) / 1e9:.2f} "
+                        f"max_reserved_gb="
+                        f"{torch.cuda.max_memory_reserved(dev) / 1e9:.2f}",
+                        file=sys.stderr)
                 print(oom_guidance("VAE training"), file=sys.stderr)
                 raise SystemExit(3)
             if args.probe_every > 0 and tr.step % args.probe_every == 0:
@@ -734,6 +749,15 @@ def main() -> None:
                 tr.save(os.path.join(tr.ckpt_dir, "latest.pt"))
             barrier(dist_info)
         tr.close()
+        if torch.cuda.is_available():
+            # Per-rank peak so a smoke run proves the fit (or sizes
+            # the next fix) instead of guessing from the OOM alone.
+            dev = torch.cuda.current_device()
+            print(f"peak_gpu_memory rank={dist_info.rank} device={dev} "
+                  f"max_allocated_gb="
+                  f"{torch.cuda.max_memory_allocated(dev) / 1e9:.2f} "
+                  f"max_reserved_gb="
+                  f"{torch.cuda.max_memory_reserved(dev) / 1e9:.2f}")
         if main_rank:
             hist = tr.loss_history
             if hist:

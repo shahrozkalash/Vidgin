@@ -67,3 +67,39 @@ def test_vae_grad_checkpoint_equivalence():
     vae.set_grad_checkpoint(False)
     assert not vae.encoder.grad_checkpoint
     assert not vae.decoder.grad_checkpoint
+
+
+def test_temporal_chunked_checkpoint_equivalence():
+    """Chunked checkpointing must be exact per segment type.
+
+    T=65/33/17 exercise every chunk plan at R11 geometry (down2,
+    transp2, transp1, causal halos); odd/small T cover edges. Same
+    outputs and grads as the unchunked call (forward to float noise:
+    chunk-shaped convs sum in a different order, ~1e-7)."""
+    for t_frames in (65, 33, 17, 10, 5, 2, 1):
+        torch.manual_seed(1)
+        vae = CausalVAE(latent_ch=16, base_ch=32).train()
+        x = torch.rand(1, 3, t_frames, 32, 32) * 2 - 1
+
+        def run():
+            mu, logvar = vae.encode(x)
+            recon = vae.decode(mu)
+            loss = recon.pow(2).mean() + 1e-4 * (
+                -0.5 * (1 + logvar - mu.pow(2) - logvar.exp()).mean())
+            loss.backward()
+            grads = {n: p.grad.clone()
+                     for n, p in vae.named_parameters()}
+            return recon.detach(), mu.detach(), loss.detach(), grads
+
+        recon0, mu0, loss0, grads0 = run()
+        vae.zero_grad(set_to_none=True)
+        vae.set_grad_checkpoint(True)
+        recon1, mu1, loss1, grads1 = run()
+        assert recon1.shape == recon0.shape, t_frames
+        assert torch.allclose(recon0, recon1, atol=1e-6), t_frames
+        assert torch.allclose(mu0, mu1, atol=1e-6), t_frames
+        assert torch.allclose(loss0, loss1, atol=1e-6), t_frames
+        for n in grads0:
+            assert torch.allclose(grads0[n], grads1[n], atol=1e-6), (
+                t_frames, n)
+        vae.set_grad_checkpoint(False)

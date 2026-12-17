@@ -85,6 +85,90 @@ def _maybe_checkpoint(module, fn, x):
     return fn(x)
 
 
+# Output frames per temporal chunk when checkpointing. Segment-level
+# checkpointing alone still OOMs a 16 GB T4 at 65f/crop320: the retained
+# segment boundaries are ~7 GB and backward recompute of the largest
+# full-res segment stacks another 5-7 GB on top. Chunking each segment
+# along T (with the exact causal halo) caps the recompute peak at
+# chunk size while keeping the math exact.
+_CHUNK_OUT_FRAMES = 9
+
+
+def _chunk_plan(kind: str, a: int, b: int, t_in: int):
+    """(in_start, in_end, trim) for output frames [a, b) of a segment.
+
+    The chunk runs fn on x[:, :, in_start:in_end] and keeps output
+    frames [trim:trim + (b - a)]. Halo frames are included so every
+    kept output frame sees exactly the input frames it would in the
+    unchunked call:
+    - causal_h2: stride-1 causal conv kt=3 (in_conv/down3/out_conv),
+      output t reads input t-2..t.
+    - causal_h4: ResBlock (two causal kt=3 convs; decoder in+mid),
+      output t reads input t-4..t. FramewiseGroupNorm is per-frame.
+    - down2: causal kt=3 stride-2 (down1/down2), output o reads
+      input 2o-2..2o.
+    - transp1: ConvTranspose kt=3 stride-1 pad=1 (up3), output t
+      reads input t-1..t+1.
+    - transp2: ConvTranspose kt=3 stride-2 pad=1 (up2/up1), output
+      o reads input around o/2 (one extra halo frame each side).
+    Pointwise silu/tanh around a segment do not change the plan.
+    """
+    if kind == "causal_h2" or kind == "causal_h4":
+        halo = 2 if kind == "causal_h2" else 4
+        in_start = max(0, a - halo)
+        return in_start, b, a - in_start
+    if kind == "down2":
+        in_start = max(0, 2 * a - 2)
+        in_end = min(t_in, 2 * b - 1)
+        return in_start, in_end, a - in_start // 2
+    if kind == "transp1":
+        in_start = max(0, a - 1)
+        in_end = min(t_in, b + 1)
+        return in_start, in_end, a - in_start
+    if kind == "transp2":
+        in_start = max(0, a // 2 - 1)
+        in_end = min(t_in, b // 2 + 2)
+        return in_start, in_end, a - 2 * in_start
+    raise ValueError(f"unknown chunk kind {kind!r}")
+
+
+def _out_frames(kind: str, t_in: int) -> int:
+    if kind == "down2":
+        return (t_in - 1) // 2 + 1
+    if kind == "transp2":
+        return 2 * t_in - 1
+    return t_in
+
+
+def _maybe_checkpoint_chunked(module, fn, x, kind: str):
+    """Checkpoint fn(x) in temporal chunks (see _chunk_plan).
+
+    Exact math: chunk outputs are sliced to the frames whose full
+    receptive field was present and concatenated, so outputs and
+    gradients match the unchunked call. Only the recompute peak in
+    backward shrinks (chunk-sized instead of segment-sized)."""
+    if not (getattr(module, "grad_checkpoint", False) and module.training
+            and torch.is_grad_enabled()):
+        return fn(x)
+    t_in = x.shape[2]
+    t_out = _out_frames(kind, t_in)
+    if t_out <= _CHUNK_OUT_FRAMES:
+        return torch.utils.checkpoint.checkpoint(
+            fn, x, use_reentrant=False)
+    parts = []
+    for a in range(0, t_out, _CHUNK_OUT_FRAMES):
+        b = min(t_out, a + _CHUNK_OUT_FRAMES)
+        in_start, in_end, trim = _chunk_plan(kind, a, b, t_in)
+        n = b - a
+
+        def run(t, trim=trim, n=n):
+            return fn(t)[:, :, trim:trim + n]
+
+        parts.append(torch.utils.checkpoint.checkpoint(
+            run, x[:, :, in_start:in_end], use_reentrant=False))
+    return torch.cat(parts, dim=2)
+
+
 class Encoder3d(nn.Module):
     """[B,3,T,H,W] -> mu, logvar [B,16,t,h,w] with 4x temporal / 8x spatial."""
 
@@ -105,11 +189,14 @@ class Encoder3d(nn.Module):
         # recomputed. The big boundaries (192ch full-res etc.) remain,
         # but the duplicated intermediates that OOM a 16 GB T4 at
         # 65 frames x crop 320 do not.
-        h = _maybe_checkpoint(self, self.in_conv, x)
-        h = _maybe_checkpoint(self, lambda t: F.silu(self.down1(t)), h)
-        h = _maybe_checkpoint(self, lambda t: F.silu(self.down2(t)), h)
-        h = _maybe_checkpoint(self, lambda t: F.silu(self.down3(t)), h)
-        h = _maybe_checkpoint(self, self.mid, h)
+        h = _maybe_checkpoint_chunked(self, self.in_conv, x, "causal_h2")
+        h = _maybe_checkpoint_chunked(
+            self, lambda t: F.silu(self.down1(t)), h, "down2")
+        h = _maybe_checkpoint_chunked(
+            self, lambda t: F.silu(self.down2(t)), h, "down2")
+        h = _maybe_checkpoint_chunked(
+            self, lambda t: F.silu(self.down3(t)), h, "causal_h2")
+        h = _maybe_checkpoint_chunked(self, self.mid, h, "causal_h4")
         return self.mu(h), self.logvar(h)
 
 
@@ -134,13 +221,16 @@ class Decoder3d(nn.Module):
         self.out_conv = CausalConv3d(base_ch, 3)
 
     def forward(self, z):
-        h = _maybe_checkpoint(
-            self, lambda t: self.mid(self.in_conv(t)), z)
-        h = _maybe_checkpoint(self, lambda t: F.silu(self.up3(t)), h)
-        h = _maybe_checkpoint(self, lambda t: F.silu(self.up2(t)), h)
-        h = _maybe_checkpoint(self, lambda t: F.silu(self.up1(t)), h)
-        return _maybe_checkpoint(
-            self, lambda t: torch.tanh(self.out_conv(t)), h)
+        h = _maybe_checkpoint_chunked(
+            self, lambda t: self.mid(self.in_conv(t)), z, "causal_h4")
+        h = _maybe_checkpoint_chunked(
+            self, lambda t: F.silu(self.up3(t)), h, "transp1")
+        h = _maybe_checkpoint_chunked(
+            self, lambda t: F.silu(self.up2(t)), h, "transp2")
+        h = _maybe_checkpoint_chunked(
+            self, lambda t: F.silu(self.up1(t)), h, "transp2")
+        return _maybe_checkpoint_chunked(
+            self, lambda t: torch.tanh(self.out_conv(t)), h, "causal_h2")
 
 
 class CausalVAE(nn.Module):
@@ -155,9 +245,11 @@ class CausalVAE(nn.Module):
         self.grad_checkpoint = False
 
     def set_grad_checkpoint(self, enabled: bool = True) -> None:
-        """Toggle segment gradient checkpointing (encoder + decoder).
-        Recomputes segment intermediates in backward: several GB less
-        activation memory at 65f/crop320, ~one extra forward of cost.
+        """Toggle temporal-chunked gradient checkpointing (encoder +
+        decoder). Recomputes segment intermediates in backward, one
+        ~9-output-frame chunk at a time: the retained boundaries stay
+        (~7 GB at 65f/crop320) but the recompute peak drops from
+        segment-sized (5-7 GB, OOM on a 16 GB T4) to chunk-sized.
         Outputs/gradients are unchanged (exact recompute)."""
         self.grad_checkpoint = bool(enabled)
         self.encoder.grad_checkpoint = bool(enabled)
