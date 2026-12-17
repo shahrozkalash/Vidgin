@@ -26,6 +26,7 @@ REAL_CLIP = "/home/hatch/workspace/round5_local/city1/clip_000021.npy"
 
 OLD_PARAMS = 3_650_851
 NEW_PARAMS = 14_588_483
+VAE130_PARAMS = 131_059_267  # base 192 / latent 32 (Sheroz 2026-12-17)
 
 
 def _fresh_old_sd(seed=0):
@@ -175,6 +176,27 @@ def test_build_vae_sizes_from_payload_not_preset():
     grown = build_vae(get_preset("small"))
     assert infer_vae_shape(grown.state_dict()) == (32, 64)
     assert sum(p.numel() for p in grown.parameters()) == NEW_PARAMS
+
+
+# --------------------------------------- (f) 130M growth (2026-12-17)
+def test_grow_small_to_vae130_param_count_and_silence():
+    torch.manual_seed(0)
+    src = CausalVAE(32, 64).state_dict()  # R11 donor geometry
+    grown, stats = grow_vae_state_dict(src, 32, 64, 32, 192)
+    assert stats["vae_total_params"] == VAE130_PARAMS
+    assert stats["vae_source_params"] == NEW_PARAMS
+    assert stats["vae_copied_params"] == NEW_PARAMS
+    assert infer_vae_shape(grown) == (32, 192)
+    # New trunk channels start silent; latent width unchanged, so
+    # mu/logvar keep all 32 rows and only widen their input axis.
+    assert grown["encoder.down1.conv.weight"][128:].abs().sum() == 0
+    assert grown["encoder.mu.weight"].shape == (32, 768, 1, 1, 1)
+    assert torch.equal(grown["encoder.mu.weight"][:, :256],
+                       src["encoder.mu.weight"])
+    assert grown["encoder.mu.weight"][:, 256:].abs().sum() == 0
+    cfg = get_preset("small-vae130")
+    assert (cfg.vae_latent_ch, cfg.vae_base_ch) == (32, 192)
+    assert cfg.latent_channels == 32  # DiT geometry unchanged
 
 
 # --------------------------------- (c) real checkpoint + clip smoke

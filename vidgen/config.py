@@ -173,6 +173,22 @@ def _small() -> VidgenConfig:
     )
 
 
+def _small_vae130() -> VidgenConfig:
+    # Sheroz 2026-12-17: after R11 (step 52,000) grow the VAE to
+    # ~130M params and train on Kaggle TPU. Base 192 / latent 32 =
+    # 131,059,267 params (closest multiple-of-8 width to 130M;
+    # latent stays 32 so the DiT geometry is unchanged). Same frame
+    # geometry as Small; donor weights transplant via grow_vae.py
+    # --to small-vae130, then train_vae --init-weights.
+    return VidgenConfig(
+        name="small-vae130", height=256, width=256, frames=33,
+        latent_channels=32, vae_latent_ch=32, vae_base_ch=192,
+        latent_t=9, latent_h=32, latent_w=32,
+        dit=DiTConfig(layers=16, dim=1024, heads=16, ffn=4096, rope_split=(22, 22, 20)),
+        target_params_m=390.0,
+    )
+
+
 def _small360p() -> VidgenConfig:
     return VidgenConfig(
         name="small360p", height=360, width=640, frames=33,
@@ -221,6 +237,7 @@ def _vidgen14b() -> VidgenConfig:
 PRESETS = {
     "tiny": _tiny,
     "small": _small,
+    "small-vae130": _small_vae130,
     "small360p": _small360p,
     "vidgen480p": _vidgen480p,
     "vidgen9b": _vidgen9b,
