@@ -156,3 +156,65 @@ def test_vae_trainer_simulated_sharding(tmp_path):
     assert not isinstance(tr.vae, DDP)
     rec = tr.train_step()
     assert abs(rec["loss"]) < 1e9
+
+
+def test_init_distributed_xla_never_forms_group(monkeypatch):
+    # TPU/XLA is single-core by design: even under a torchrun env with
+    # WORLD_SIZE=2, --device xla/tpu must stay single-process (no gloo
+    # group, no DDP wrap of an XLA model).
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    for dev in ("xla", "tpu"):
+        info = init_distributed(dev)
+        assert info.world_size == 1 and not info.is_distributed
+    assert not (torch.distributed.is_available()
+                and torch.distributed.is_initialized())
+
+
+def test_vae_ddp_gloo_two_process_train_ckpt_resume(tmp_path):
+    """Real 2-process DDP smoke via torchrun (gloo/CPU, tiny preset).
+
+    Proves: both ranks train, ONLY rank 0 writes the checkpoint/log
+    (one log line per step, not two), checkpoint keys are plain (no
+    ``module.`` prefix), and a 2-process resume continues from it.
+    This is the same code path Kaggle T4 x2 runs with nccl/CUDA.
+    """
+    import json
+    import os
+    import subprocess
+    import sys
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ckpt_dir = tmp_path / "ddp_vae"
+    log = tmp_path / "train.jsonl"
+
+    def torchrun(extra):
+        cmd = [sys.executable, "-m", "torch.distributed.run",
+               "--standalone", "--nproc_per_node=2",
+               "-m", "vidgen.train_vae", "--", "--preset", "tiny",
+               "--batch-size", "1", "--num-clips", "16",
+               "--device", "cpu", "--ckpt-dir", str(ckpt_dir),
+               "--log", str(log)] + extra
+        r = subprocess.run(cmd, cwd=repo, capture_output=True,
+                           text=True, timeout=600)
+        assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+        return r.stdout
+
+    out = torchrun(["--steps", "2", "--ckpt-every", "2"])
+    assert "world_size=2" in out and "global_batch=2" in out
+    assert (ckpt_dir / "step_000002.pt").exists()
+    assert (ckpt_dir / "latest.pt").exists()
+    lines = [json.loads(l) for l in open(log) if l.strip()]
+    assert len(lines) == 2  # rank 0 logs only, one line per step
+    payload = torch.load(ckpt_dir / "latest.pt", map_location="cpu",
+                         weights_only=False)
+    assert payload["step"] == 2
+    assert not any(k.startswith("module.") for k in payload["vae"])
+
+    out = torchrun(["--steps", "1", "--ckpt-every", "1",
+                    "--resume", str(ckpt_dir / "latest.pt")])
+    assert "resumed" in out and "at step 2" in out
+    payload = torch.load(ckpt_dir / "latest.pt", map_location="cpu",
+                         weights_only=False)
+    assert payload["step"] == 3

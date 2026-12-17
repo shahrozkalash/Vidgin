@@ -125,6 +125,12 @@ def init_distributed(prefer: str = "cpu") -> DistInfo:
     info = env_dist_info()
     if not info.is_distributed:
         return info
+    if str(prefer).lower() in ("xla", "tpu"):
+        # XLA/TPU runs single-core by design (vidgen/xla_support.py):
+        # never form a gloo group or DDP-wrap an XLA model, even if the
+        # launcher set WORLD_SIZE. Multi-core TPU needs xmp.spawn,
+        # which is deliberately not built yet.
+        return DistInfo(rank=0, world_size=1, local_rank=0)
     if dist.is_available() and dist.is_initialized():
         return current_dist_info()
     want_cuda = prefer != "cpu" and torch.cuda.is_available()
@@ -170,6 +176,25 @@ def barrier(info: DistInfo | None = None) -> None:
 def destroy_distributed() -> None:
     if dist.is_available() and dist.is_initialized():
         dist.destroy_process_group()
+
+
+def all_reduce_mean(values: list[float], info: DistInfo | None = None,
+                    device: torch.device | str = "cpu") -> list[float]:
+    """Mean of scalar log values across ranks (logging only).
+
+    Every rank must call this the same number of times per step, like
+    any collective. No-op (returns ``values`` unchanged) without a live
+    group, so single-process logs are byte-identical to before.
+    """
+    info = info or current_dist_info()
+    if not info.is_distributed:
+        return list(values)
+    if not (dist.is_available() and dist.is_initialized()):
+        return list(values)
+    t = torch.tensor(values, dtype=torch.float64, device=device)
+    dist.all_reduce(t, op=dist.ReduceOp.SUM)
+    t.div_(info.world_size)
+    return [float(v) for v in t.cpu()]
 
 
 def sync_gradients(module: torch.nn.Module, info: DistInfo | None = None) -> None:

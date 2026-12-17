@@ -32,6 +32,7 @@ from vidgen.config import VidgenConfig, get_preset, resolve_device
 from vidgen.data.buckets import BucketSampler
 from vidgen.distributed import (
     DistInfo,
+    all_reduce_mean,
     barrier,
     destroy_distributed,
     init_distributed,
@@ -278,7 +279,12 @@ class VAETrainer:
         # advance on a skipped step (see train.py).
         if self.sched is not None and outcome == "stepped":
             self.sched.step()
-        if self.ema is not None and outcome == "stepped":
+        if self.ema is not None and outcome == "stepped" \
+                and self.is_main_rank:
+            # Rank 0 only: weights are identical across ranks under
+            # DDP and only rank 0 checkpoints, so other ranks' EMA
+            # copies would be pure waste (and stale on resume-load
+            # they are overwritten from the checkpoint anyway).
             self.ema.update({"vae": unwrap_model(self.vae)})
         # Critic's own step: one hinge update on the last micro-batch's
         # (real, detached recon) pair, only when the VAE actually
@@ -297,8 +303,15 @@ class VAETrainer:
             last_disc = float(d_loss.detach())
         secs = time.perf_counter() - t0
         samples = last_batch * self.world_size * self.grad_accum
-        rec = {"step": self.step, "loss": total_loss / self.grad_accum,
-               "recon": last_recon, "kl": last_kl,
+        # Logged loss/recon/kl are the cross-rank MEAN under DDP (each
+        # rank's local value covers only its own data slice); a no-op
+        # single-process. loss_history therefore means the same thing
+        # at any world size.
+        log_loss, log_recon, log_kl = all_reduce_mean(
+            [total_loss / self.grad_accum, last_recon, last_kl],
+            self.dist_info, self.device)
+        rec = {"step": self.step, "loss": log_loss,
+               "recon": log_recon, "kl": log_kl,
                "lr": self.opt.param_groups[0]["lr"], "grad_norm": float(grad_norm),
                "secs": round(secs, 3),
                "clips_per_sec": round(samples / max(secs, 1e-9), 2)}
