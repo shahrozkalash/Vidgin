@@ -10,7 +10,8 @@ export const Navbar: React.FC = () => {
   // Keep the list live: it updates the moment a new video is made.
   useEffect(() => subscribeProjects(() => setProjects(loadProjects())), []);
 
-  // Close the dropdown when the user taps anywhere outside it.
+  // Close the dropdown when the user taps anywhere outside it,
+  // or presses Escape.
   useEffect(() => {
     if (!menuOpen) return;
     const onDown = (e: MouseEvent) => {
@@ -18,8 +19,15 @@ export const Navbar: React.FC = () => {
         setMenuOpen(false);
       }
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
     document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
   }, [menuOpen]);
 
   const scrollTop = () => {
@@ -36,10 +44,15 @@ export const Navbar: React.FC = () => {
     if (navigator.share) {
       try {
         await navigator.share(shareData);
-      } catch {
+        return;
+      } catch (err) {
         // The user closed the share sheet — nothing to do.
+        // Any other failure falls through to copying the link
+        // instead of failing silently.
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
       }
-      return;
     }
     try {
       await navigator.clipboard.writeText(window.location.href);

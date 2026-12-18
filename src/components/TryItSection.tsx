@@ -1,6 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, ArrowUp, Sliders, Download } from 'lucide-react';
-import { addProject, subscribeProjectReuse } from '../lib/projects';
+import {
+  addProject,
+  subscribeProjectReuse,
+  MAX_PROMPT_CHARS,
+} from '../lib/projects';
 
 export const TryItSection: React.FC = () => {
   const [prompt, setPrompt] = useState<string>('');
@@ -51,12 +55,29 @@ export const TryItSection: React.FC = () => {
     a.href = url;
     a.download = `vidgin-${slug}.txt`;
     a.click();
-    URL.revokeObjectURL(url);
+    // Revoking immediately can cancel the download in some
+    // browsers; give it a moment to start first.
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
+
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const genTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Never leave timers running after the card unmounts: they
+  // would set state on a dead component and save a project the
+  // user already navigated away from.
+  useEffect(
+    () => () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+      if (genTimer.current) clearInterval(genTimer.current);
+    },
+    []
+  );
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => {
       setToastMessage(null);
     }, 3000);
   };
@@ -76,18 +97,23 @@ export const TryItSection: React.FC = () => {
     const intervalMs = 300;
     let step = 0;
 
-    const timer = setInterval(() => {
+    genTimer.current = setInterval(() => {
       step++;
       const currentChunk = Math.min(chunks - 1, Math.floor((step / 10) * chunks));
       setActiveChunkStep(currentChunk);
       setGenProgress(Math.min(100, Math.round((step / 10) * 100)));
 
       if (step >= 10) {
-        clearInterval(timer);
+        if (genTimer.current) clearInterval(genTimer.current);
+        genTimer.current = null;
         setIsGenerating(false);
         setIsDone(true);
-        addProject(sentText, sentSecs);
-        showToast(`Your ${sentSecs}s video is ready`);
+        const saved = addProject(sentText, sentSecs);
+        showToast(
+          saved
+            ? `Your ${sentSecs}s video is ready`
+            : `Your ${sentSecs}s video is ready — but it could not be saved to Projects`
+        );
       }
     }, intervalMs);
   };
@@ -212,6 +238,7 @@ export const TryItSection: React.FC = () => {
             <textarea
               id="prompt-input"
               rows={2}
+              maxLength={MAX_PROMPT_CHARS}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               placeholder="Describe your video…"
